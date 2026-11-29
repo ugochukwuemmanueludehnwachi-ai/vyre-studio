@@ -1,0 +1,78 @@
+name: Build Vyre Studio APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-debug-apk:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Locate Android project or extract build kit
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIP="VyreStudio_Free_APK_Build_Kit.zip"
+          if [[ -f settings.gradle || -f settings.gradle.kts ]]; then
+            PROJECT_DIR="."
+          elif [[ -f "$ZIP" ]]; then
+            mkdir -p source
+            unzip -q "$ZIP" -d source
+            PROJECT_DIR="$(find source -maxdepth 5 -type f \
+              \( -name settings.gradle -o -name settings.gradle.kts \) \
+              -printf '%h\n' | head -n 1)"
+          else
+            echo "ERROR: No Gradle project at repository root and '$ZIP' is missing." >&2
+            echo "Commit the Android project or the build-kit ZIP." >&2
+            exit 1
+          fi
+          if [[ -z "$PROJECT_DIR" || ! -f "$PROJECT_DIR/app/build.gradle" && ! -f "$PROJECT_DIR/app/build.gradle.kts" ]]; then
+            echo "ERROR: Could not locate an Android app Gradle module." >&2
+            find . -maxdepth 5 -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print
+            exit 1
+          fi
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+          echo "Android project root: $PROJECT_DIR"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK packages
+        run: |
+          yes | sdkmanager --licenses
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Set up Gradle 8.9
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+
+      - name: Build debug APK
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$PROJECT_DIR"
+          gradle --no-daemon --stacktrace :app:assembleDebug
+          mkdir -p "$GITHUB_WORKSPACE/build-output"
+          cp app/build/outputs/apk/debug/*.apk "$GITHUB_WORKSPACE/build-output/"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: vyre-studio-debug-apk
+          path: build-output/*.apk
+          if-no-files-found: error
+          retention-days: 7

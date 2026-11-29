@@ -1,69 +1,221 @@
 
-name: Build Vyre Studio APK
+name: Vyre Studio - Android Build
 
 on:
   workflow_dispatch:
   push:
-    branches: [main]
+    branches:
+      - main
 
 permissions:
   contents: read
 
+concurrency:
+  group: vyre-studio-android-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ANDROID_API: "35"
+  ANDROID_BUILD_TOOLS: "35.0.0"
+  JAVA_VERSION: "17"
+
 jobs:
   build-debug-apk:
+    name: Build and Validate APK
     runs-on: ubuntu-latest
+    timeout-minutes: 40
 
     steps:
-      - name: Checkout repository
+      - name: Checkout source
         uses: actions/checkout@v4
 
-      - name: Extract Vyre Studio source archive
+      - name: Verify source archive
+        shell: bash
         run: |
+          set -euo pipefail
+
+          ARCHIVE="VyreStudio_Free_APK_Build_Kit.zip"
+
+          if [ ! -f "$ARCHIVE" ]; then
+            echo "::error::Source archive not found: $ARCHIVE"
+            echo "Repository files:"
+            ls -la
+            exit 1
+          fi
+
+          unzip -t "$ARCHIVE"
+
+      - name: Extract project
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p source
           unzip -q VyreStudio_Free_APK_Build_Kit.zip -d source
 
-      - name: Set up Java 17
+          echo "Extracted project files:"
+          find source -maxdepth 4 -type f | head -150
+
+      - name: Set up Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Configure Android SDK
+        shell: bash
         run: |
-          echo "ANDROID_HOME=${ANDROID_HOME}" >> "$GITHUB_ENV"
-          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
-          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          set -euo pipefail
 
-      - name: Install Android SDK packages
-        run: |
-          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-
-          if [ ! -x "$SDKMANAGER" ]; then
-            echo "ERROR: Android SDK manager not found"
+          if [ -z "${ANDROID_HOME:-}" ]; then
+            echo "::error::ANDROID_HOME is not configured"
             exit 1
           fi
 
-          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          echo "$ANDROID_HOME/cmdline-tools/latest/bin" >> "$GITHUB_PATH"
 
-          "$SDKMANAGER" --sdk_root="$ANDROID_HOME" \
+          ls -la "$ANDROID_HOME/cmdline-tools/latest/bin"
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+
+          if [ ! -x "$SDKMANAGER" ]; then
+            echo "::error::sdkmanager executable not found"
+            exit 1
+          fi
+
+          yes | "$SDKMANAGER" \
+            --sdk_root="$ANDROID_HOME" \
+            --licenses || true
+
+          "$SDKMANAGER" \
+            --sdk_root="$ANDROID_HOME" \
             "platform-tools" \
-            "platforms;android-35" \
-            "build-tools;35.0.0"
+            "platforms;android-${ANDROID_API}" \
+            "build-tools;${ANDROID_BUILD_TOOLS}"
 
-      - name: Set up Gradle 8.9
+          "$ANDROID_HOME/platform-tools/adb" version
+
+      - name: Locate Android project
+        id: project
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PROJECT_DIR=""
+
+          while IFS= read -r -d '' FILE; do
+            CANDIDATE="$(dirname "$FILE")"
+
+            if [ -f "$CANDIDATE/settings.gradle" ] || \
+               [ -f "$CANDIDATE/settings.gradle.kts" ]; then
+              PROJECT_DIR="$CANDIDATE"
+              break
+            fi
+          done < <(find source -type f \
+            \( -name settings.gradle -o -name settings.gradle.kts \) \
+            -print0)
+
+          if [ -z "$PROJECT_DIR" ]; then
+            echo "::error::Android Gradle project not found"
+            find source -maxdepth 5 -type f
+            exit 1
+          fi
+
+          echo "project_dir=$PROJECT_DIR" >> "$GITHUB_OUTPUT"
+          echo "Project directory: $PROJECT_DIR"
+
+      - name: Configure Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
 
-      - name: Build debug APK
-        working-directory: source
+      - name: Validate Gradle project
+        working-directory: ${{ steps.project.outputs.project_dir }}
+        shell: bash
         run: |
-          gradle --no-daemon --stacktrace :app:assembleDebug
+          set -euo pipefail
 
-      - name: Upload APK
+          echo "Checking Gradle configuration..."
+
+          if [ -f gradlew ]; then
+            chmod +x gradlew
+            ./gradlew --version
+          else
+            gradle --version
+          fi
+
+      - name: Build debug APK
+        working-directory: ${{ steps.project.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ -f gradlew ]; then
+            ./gradlew --no-daemon --stacktrace \
+              :app:assembleDebug
+          else
+            gradle --no-daemon --stacktrace \
+              :app:assembleDebug
+          fi
+
+      - name: Validate generated APK
+        id: apk
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PROJECT="${{ steps.project.outputs.project_dir }}"
+          APK_DIR="$PROJECT/app/build/outputs/apk/debug"
+
+          if [ ! -d "$APK_DIR" ]; then
+            echo "::error::APK output directory not found"
+            find "$PROJECT" -type f -name "*.apk"
+            exit 1
+          fi
+
+          APK="$(find "$APK_DIR" -maxdepth 1 \
+            -type f -name "*.apk" | head -n 1)"
+
+          if [ -z "$APK" ]; then
+            echo "::error::No APK generated"
+            exit 1
+          fi
+
+          if [ ! -s "$APK" ]; then
+            echo "::error::Generated APK is empty"
+            exit 1
+          fi
+
+          mkdir -p release
+          cp "$APK" release/Vyre-Studio-debug.apk
+
+          echo "apk_path=release/Vyre-Studio-debug.apk" \
+            >> "$GITHUB_OUTPUT"
+
+          echo "APK successfully generated:"
+          ls -lh release/Vyre-Studio-debug.apk
+
+      - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: vyre-studio-debug-apk
-          path: source/app/build/outputs/apk/debug/*.apk
+          name: Vyre-Studio-Android-APK
+          path: release/Vyre-Studio-debug.apk
           if-no-files-found: error
           retention-days: 7
+
+      - name: Build summary
+        if: always()
+        shell: bash
+        run: |
+          echo "## Vyre Studio Android Build" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Java: $JAVA_VERSION" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Android API: $ANDROID_API" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Build tools: $ANDROID_BUILD_TOOLS" >> "$GITHUB_STEP_SUMMARY"
+          echo "- Result: ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
           
